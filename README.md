@@ -22,6 +22,12 @@ Test it works:
 claude mcp call mcp-x-server search_tweets '{"query":"AI", "limit":1}'
 ```
 
+## X read tools
+
+[TwitterAPI.io](https://twitterapi.io/) shut down on 2026-12-19. To opt in, set `MCP_X_READ_PROVIDER=blipbird` and `BLIPBIRD_API_KEY` in the MCP server environment, then restart. The old `TWITTER_API` key is never used for Blipbird. Remove both new variables to revert. Cookie-based actions and unsupported tools are unchanged.
+
+Search, mentions, handle timelines, individual posts, profiles and followers use paid reads. Use a handle for follower lookup. Search and follower pages can contain more records than the local output limit. Billing applies to results returned by the API.
+
 ## What You Get
 
 **32 MCP Tools** organized by category:
