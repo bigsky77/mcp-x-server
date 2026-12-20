@@ -12,10 +12,13 @@ class TwitterAPIClient:
     """Wrapper for TwitterAPI.io for read operations."""
 
     def __init__(self, api_key: Optional[str] = None):
-        self.base_url = "https://api.twitterapi.io"
-        self.api_key = api_key or os.getenv("TWITTER_API")
+        # An explicit legacy constructor key must never be forwarded to another service.
+        self.blipbird = api_key is None and os.getenv("MCP_X_READ_PROVIDER") == "blipbird"
+        self.base_url = "https://api.blipbird.com" if self.blipbird else "https://api.twitterapi.io"
+        key_name = "BLIPBIRD_API_KEY" if self.blipbird else "TWITTER_API"
+        self.api_key = api_key or os.getenv(key_name, "").strip()
         if not self.api_key:
-            raise ValueError("TWITTER_API key not found in environment")
+            raise ValueError(f"{key_name} key not found in environment")
         self.headers = {
             "X-API-Key": self.api_key,
             "Content-Type": "application/json"
@@ -26,12 +29,27 @@ class TwitterAPIClient:
         url = f"{self.base_url}{endpoint}"
 
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=self.headers, params=params) as response:
+            async with session.get(url, headers=self.headers, params=params, allow_redirects=False) as response:
                 if response.status == 200:
                     return await response.json()
                 else:
-                    error_text = await response.text()
-                    raise Exception(f"API request failed with status {response.status}: {error_text}")
+                    raise RuntimeError(f"API request failed with status {response.status}")
+
+    async def _read_pages(self, endpoint: str, params: dict, field: str, limit: int) -> List[dict]:
+        rows = []
+        seen = set()
+        cursor = ""
+        while len(rows) < limit:
+            page = await self._make_request(endpoint, {**params, "cursor": cursor})
+            items = page.get(field) or []
+            if not items:
+                break
+            rows.extend(items)
+            cursor = page.get("next_cursor")
+            if not page.get("has_next_page") or not cursor or cursor in seen:
+                break
+            seen.add(cursor)
+        return rows[:limit]
 
     async def search_tweets(
         self, query: str, limit: int = 20, filter_type: Optional[str] = None
@@ -46,29 +64,10 @@ class TwitterAPIClient:
             params = {
                 "query": query,
                 "queryType": query_type,
-                "cursor": ""
             }
 
-            all_tweets = []
-            cursor = ""
-
-            # Fetch tweets until we have enough or no more pages
-            while len(all_tweets) < limit:
-                params["cursor"] = cursor
-                result = await self._make_request("/twitter/tweet/advanced_search", params)
-
-                tweets = result.get("tweets", [])
-                all_tweets.extend(tweets)
-
-                if not result.get("has_next_page", False):
-                    break
-
-                cursor = result.get("next_cursor", "")
-                if not cursor:
-                    break
-
-            # Limit to requested count
-            return [self._serialize_tweet(t) for t in all_tweets[:limit]]
+            tweets = await self._read_pages("/twitter/tweet/advanced_search", params, "tweets", limit)
+            return [self._serialize_tweet(t) for t in tweets]
         except Exception as e:
             raise Exception(f"Failed to search tweets: {e}")
 
@@ -89,37 +88,15 @@ class TwitterAPIClient:
     async def get_user_tweets(self, username: str, limit: int = 20) -> List[dict]:
         """Get tweets from user timeline."""
         try:
-            # First get user info to get user ID
-            user_info = await self.get_user(username)
-            user_id = user_info.get("id")
-
-            # Use search with from: operator as workaround
-            # TwitterAPI.io doesn't have a direct user tweets endpoint in the docs we found
+            # The search uses the handle directly. No extra profile read is needed.
             query = f"from:{username}"
             params = {
                 "query": query,
                 "queryType": "Latest",
-                "cursor": ""
             }
 
-            all_tweets = []
-            cursor = ""
-
-            while len(all_tweets) < limit:
-                params["cursor"] = cursor
-                result = await self._make_request("/twitter/tweet/advanced_search", params)
-
-                tweets = result.get("tweets", [])
-                all_tweets.extend(tweets)
-
-                if not result.get("has_next_page", False):
-                    break
-
-                cursor = result.get("next_cursor", "")
-                if not cursor:
-                    break
-
-            return [self._serialize_tweet(t) for t in all_tweets[:limit]]
+            tweets = await self._read_pages("/twitter/tweet/advanced_search", params, "tweets", limit)
+            return [self._serialize_tweet(t) for t in tweets]
         except Exception as e:
             raise Exception(f"Failed to get user tweets: {e}")
 
@@ -141,59 +118,22 @@ class TwitterAPIClient:
             params = {
                 "query": query,
                 "queryType": "Latest",
-                "cursor": ""
             }
 
-            all_tweets = []
-            cursor = ""
-
-            while len(all_tweets) < limit:
-                params["cursor"] = cursor
-                result = await self._make_request("/twitter/tweet/advanced_search", params)
-
-                tweets = result.get("tweets", [])
-                all_tweets.extend(tweets)
-
-                if not result.get("has_next_page", False):
-                    break
-
-                cursor = result.get("next_cursor", "")
-                if not cursor:
-                    break
-
-            return [self._serialize_tweet(t) for t in all_tweets[:limit]]
+            tweets = await self._read_pages("/twitter/tweet/advanced_search", params, "tweets", limit)
+            return [self._serialize_tweet(t) for t in tweets]
         except Exception as e:
             raise Exception(f"Failed to get mentions: {e}")
 
     async def get_followers(self, user_id: str, limit: int = 20) -> List[dict]:
         """Get followers for a user."""
         try:
-            # TwitterAPI.io uses username, not user_id
-            # We need to handle this - for now assume user_id could be username
-            params = {
-                "userName": user_id,
-                "cursor": "",
-                "pageSize": min(limit, 200)
-            }
-
-            all_followers = []
-            cursor = ""
-
-            while len(all_followers) < limit:
-                params["cursor"] = cursor
-                result = await self._make_request("/twitter/user/followers", params)
-
-                followers = result.get("followers", [])
-                all_followers.extend(followers)
-
-                if len(followers) == 0:
-                    break
-
-                # Check if we need more pages
-                if len(followers) < params["pageSize"]:
-                    break
-
-            return [self._serialize_user(u) for u in all_followers[:limit]]
+            # The upstream parameter is named user_id but this route requires a handle.
+            params = {"userName": user_id.lstrip("@")}
+            if not self.blipbird:
+                params["pageSize"] = min(limit, 200)
+            followers = await self._read_pages("/twitter/user/followers", params, "followers", limit)
+            return [self._serialize_user(u) for u in followers]
         except Exception as e:
             raise Exception(f"Failed to get followers: {e}")
 
@@ -337,9 +277,9 @@ class TwitterAPIClient:
             "description": user.get("description", ""),
             "created_at": user.get("createdAt", ""),
             "metrics": {
-                "followers": user.get("followers", 0),
-                "following": user.get("following", 0),
-                "tweets": user.get("statusesCount", 0),
+                "followers": user.get("followers", user.get("followers_count", 0)),
+                "following": user.get("following", user.get("following_count", 0)),
+                "tweets": user.get("statusesCount", user.get("statuses_count", 0)),
             },
             "verified": user.get("isBlueVerified", False),
         }
